@@ -282,6 +282,18 @@ export interface Pick {
   position_pct?: number | null;
   horizon_sessions?: number | null;
   rules_version?: string;
+  /** Same-day percentile (0-100) of the close-to-close return in the in-context set; null when the set is too small. */
+  pctile?: Partial<Record<Horizon, number | null>>;
+  /** The first `exit` review graded as a paper exit (pipeline/paper.py). */
+  paper?: PaperExit | null;
+}
+
+interface PaperExit {
+  review_date: string;
+  exit_date: string;
+  exit_pct: number;
+  pct: Partial<Record<Horizon, number>>;
+  rsp_pct: Partial<Record<Horizon, number>>;
 }
 
 type PerHorizon<P extends string, T> = { [K in `${P}_${Horizon}`]?: T };
@@ -298,8 +310,25 @@ export type LedgerStats = {
   avg_mark_pct?: number | null;
   avg_mark_ex_rsp?: number | null;
   avg_mfe_r: number | null;
-} & PerHorizon<"n" | "weeks", number>
-  & PerHorizon<"avg_pct" | "avg_r" | "win_rate" | "avg_ex_rsp" | "avg_ex_spy" | "beat_rsp", number | null>;
+} & PerHorizon<"n" | "weeks" | "n_pctile", number>
+  & PerHorizon<"avg_pct" | "avg_r" | "win_rate" | "avg_ex_rsp" | "avg_ex_spy" | "beat_rsp" | "avg_pctile", number | null>;
+
+/** ledger.review_stats: the agent's exit calls (paper) vs the fixed rule, per horizon. */
+export type ReviewStats = { n: number; low_sample: boolean } & PerHorizon<"n", number>
+  & PerHorizon<"avg_rule_pct" | "avg_paper_pct" | "avg_paper_vs_rule", number | null>;
+
+/** watch.summary: one list's close-to-close shadow rows, per horizon. */
+export type WatchSummary = { n: number; low_sample: boolean } & PerHorizon<"n", number>
+  & PerHorizon<"avg_pct" | "avg_ex_rsp" | "beat_rsp", number | null>;
+
+/** account.series: one session of the non-compounded, size-weighted book. */
+export interface AccountPoint {
+  date: string;
+  gross_pct: number;
+  book_pct: number;
+  book_unscaled_pct: number;
+  rsp_same_weights_pct: number;
+}
 
 export interface Ledger {
   updated: string;
@@ -310,6 +339,7 @@ export interface Ledger {
     all: LedgerStats;
     by_conviction: Record<string, LedgerStats>;
     by_setup: Record<string, LedgerStats>;
+    reviews?: ReviewStats;
     cost_assumption: string;
   };
   /** Control arm: every in-context mechanical signal at fixed levels (pipeline/ledger.py). */
@@ -317,7 +347,14 @@ export interface Ledger {
     version?: string;
     all: LedgerStats; picked: LedgerStats; unpicked: LedgerStats;
     by_setup: Record<string, LedgerStats>; rule: string;
+    /** Signal rows split by the SPY gate on their as_of; matched rows summarized apart. */
+    by_gate?: Record<"gate on" | "gate off", LedgerStats>;
+    matched?: LedgerStats;
   };
+  /** Watchlist and avoid shadow arms (pipeline/watch.py). */
+  watch?: { watchlist?: WatchSummary; avoid?: WatchSummary };
+  /** Daily account series from the first v2 entry to `updated` (pipeline/account.py). */
+  account?: AccountPoint[];
 }
 
 /** AES-GCM file envelope (see crypto.ts). */

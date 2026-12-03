@@ -6,7 +6,7 @@
 // requests, unlike the real payload. Typed against site/src/lib/types.ts, so
 // `npm run typecheck` fails when the payload shape changes and this falls behind.
 // =============================================================================
-import type { Candidate, Day, DashboardIndex, Ledger, LedgerStats, Pick as LedgerPick } from "../../site/src/lib/types.ts";
+import type { AccountPoint, Candidate, Day, DashboardIndex, Ledger, LedgerStats, Pick as LedgerPick, WatchSummary } from "../../site/src/lib/types.ts";
 
 export const LATEST = "2026-11-13";
 export const PREVIOUS = "2026-11-12";
@@ -141,16 +141,41 @@ const pick = (p: Partial<LedgerPick> & Pick<LedgerPick, "id" | "ticker" | "as_of
   ...p,
 });
 
+// Same-day percentile by horizon, null where the in-context set was too small.
+const PCTILE_STATS: Partial<LedgerStats> = {
+  avg_pctile_21: 58.3, n_pctile_21: 3, avg_pctile_42: 61.0, n_pctile_42: 2,
+  avg_pctile_63: 66.5, n_pctile_63: 2, avg_pctile_126: null, n_pctile_126: 0,
+};
+
+const watchSummary = (n: number, avgPct: number, exRsp: number): WatchSummary => ({
+  n, low_sample: true,
+  n_21: n, avg_pct_21: avgPct, avg_ex_rsp_21: exRsp, beat_rsp_21: 50,
+  n_42: n - 1, avg_pct_42: avgPct + 1, avg_ex_rsp_42: exRsp, beat_rsp_42: 50,
+  n_63: 0, avg_pct_63: null, avg_ex_rsp_63: null, beat_rsp_63: null,
+  n_126: 0, avg_pct_126: null, avg_ex_rsp_126: null, beat_rsp_126: null,
+});
+
+const account: AccountPoint[] = [
+  { date: "2026-10-05", gross_pct: 10.0, book_pct: 0.12, book_unscaled_pct: 0.12, rsp_same_weights_pct: 0.05 },
+  { date: "2026-10-19", gross_pct: 18.0, book_pct: 0.64, book_unscaled_pct: 0.71, rsp_same_weights_pct: 0.22 },
+  { date: PREVIOUS, gross_pct: 18.0, book_pct: 0.81, book_unscaled_pct: 0.9, rsp_same_weights_pct: 0.38 },
+  { date: LATEST, gross_pct: 18.0, book_pct: 0.94, book_unscaled_pct: 1.04, rsp_same_weights_pct: 0.45 },
+];
+
 export const ledger: Ledger = {
   updated: LATEST,
   picks: [
     pick({ id: "demo-1", ticker: "STRK", as_of: "2026-07-01", status: "complete", setup: "breakout",
       r: { "21": 0.9, "42": 1.4, "63": 1.8 }, pct: { "21": 5.1, "42": 8.0, "63": 10.2 },
-      spy_pct: { "21": 1.5, "42": 2.9, "63": 4.0 }, rsp_pct: { "21": 1.1, "42": 2.0, "63": 3.2 }, mfe_r: 2.1 }),
+      spy_pct: { "21": 1.5, "42": 2.9, "63": 4.0 }, rsp_pct: { "21": 1.1, "42": 2.0, "63": 3.2 }, mfe_r: 2.1,
+      pctile: { "21": 72.5, "42": 68.0, "63": 66.5, "126": null },
+      paper: { review_date: "2026-08-20", exit_date: "2026-08-21", exit_pct: 6.2,
+        pct: { "21": 5.1, "42": 6.2, "63": 6.2 }, rsp_pct: { "21": 1.1, "42": 2.0, "63": 3.2 } } }),
     pick({ id: "demo-2", ticker: "SOYL", as_of: "2026-07-15", status: "stopped", setup: "squeeze",
       exit_date: "2026-08-03", exit_r: -1, exit_pct: -7.9, exit_reason: "stop",
       r: { "21": -1, "42": -1, "63": -1 }, pct: { "21": -7.9, "42": -7.9, "63": -7.9 },
-      spy_pct: { "21": 0.4, "42": 1.2, "63": 2.5 }, rsp_pct: { "21": 0.2, "42": 0.8, "63": 1.4 }, mfe_r: 0.2, mae_r: -1 }),
+      spy_pct: { "21": 0.4, "42": 1.2, "63": 2.5 }, rsp_pct: { "21": 0.2, "42": 0.8, "63": 1.4 }, mfe_r: 0.2, mae_r: -1,
+      pctile: { "21": 44.1, "42": 54.0, "63": null, "126": null } }),
     pick({ id: "demo-3", ticker: "MASS", as_of: "2026-09-10", status: "not_filled", setup: "pullback_reclaim", entry: null, entry_date: null, mfe_r: null, mae_r: null }),
     pick({ id: "demo-4", ticker: "INIT", as_of: "2026-10-02", status: "open", setup: "squeeze", entry: 74.2, entry_date: "2026-10-05", stop: 66.0,
       mark: { date: LATEST, sessions: 29, pct: 13.1, spy_pct: 4.0, rsp_pct: 3.1 } }),
@@ -160,9 +185,16 @@ export const ledger: Ledger = {
   ],
   stats: {
     version: "demo",
-    all: stats(6),
+    all: stats(6, PCTILE_STATS),
     by_conviction: { "3": stats(5), "4": stats(1, { n_63: 0, avg_ex_rsp_63: null, beat_rsp_63: null }) },
     by_setup: { breakout: stats(1), squeeze: stats(3), pullback_reclaim: stats(2) },
+    reviews: {
+      n: 1, low_sample: true,
+      n_21: 1, avg_rule_pct_21: 5.1, avg_paper_pct_21: 5.1, avg_paper_vs_rule_21: 0.0,
+      n_42: 1, avg_rule_pct_42: 8.0, avg_paper_pct_42: 6.2, avg_paper_vs_rule_42: -1.8,
+      n_63: 1, avg_rule_pct_63: 10.2, avg_paper_pct_63: 6.2, avg_paper_vs_rule_63: -4.0,
+      n_126: 0, avg_rule_pct_126: null, avg_paper_pct_126: null, avg_paper_vs_rule_126: null,
+    },
     cost_assumption: "Costs: 0.05% commission and 2 ticks of slippage each way (synthetic demo)",
   },
   control: {
@@ -171,6 +203,10 @@ export const ledger: Ledger = {
     picked: stats(6),
     unpicked: stats(34, { avg_ex_rsp_63: 0.2 }),
     by_setup: { "Squeeze, picked": stats(3), "Squeeze, passed on": stats(12, { avg_ex_rsp_63: -0.4 }) },
-    rule: "Synthetic control rule: every in-context signal at fixed 3 ATR stops",
+    by_gate: { "gate on": stats(28, { avg_ex_rsp_63: 0.9 }), "gate off": stats(12, { avg_ex_rsp_63: -0.3 }) },
+    matched: stats(6, { avg_ex_rsp_63: 1.1 }),
+    rule: "Synthetic control rule: every in-context signal at fixed 3 ATR stops; the SPY gate is recorded, not required",
   },
+  watch: { watchlist: watchSummary(4, 2.6, 0.8), avoid: watchSummary(3, -1.9, -3.1) },
+  account,
 };

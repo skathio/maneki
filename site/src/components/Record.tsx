@@ -1,8 +1,10 @@
 // Track record: headline stats vs RSP, then every position (expandable rows on a phone, a table on desktop).
 import { useState } from "react";
-import { convictionDots, fmtPct, fmtPrice, fmtR, setupLabel, shortDate, statusLabel, tradingViewUrl } from "../lib/format.ts";
-import { HORIZONS, type Horizon, type Ledger, type LedgerStats, type Pick } from "../lib/types.ts";
-import { Button, Card, ExtLink, Fold, Icon, Num, Rows, Stat, useMedia } from "./ui.tsx";
+import { convictionDots, fmtNum, fmtPct, fmtPrice, fmtR, setupLabel, shortDate, statusLabel, tradingViewUrl } from "../lib/format.ts";
+import {
+  HORIZONS, type AccountPoint, type Horizon, type Ledger, type LedgerStats, type Pick, type ReviewStats, type WatchSummary,
+} from "../lib/types.ts";
+import { Button, Card, ExtLink, Fold, Icon, Num, Pill, Rows, Stat, SubHead, useMedia } from "./ui.tsx";
 
 const STATUS_TONE: Partial<Record<Pick["status"], string>> = { open: "text-accent", stopped: "text-bad", complete: "text-good" };
 
@@ -112,8 +114,16 @@ function PickTable({ picks }: { picks: Pick[] }) {
 }
 
 const H: Horizon = "63";
+const LOW_SAMPLE = 30;
 
-function GroupList({ groups, label = (k) => k }: { groups: Record<string, LedgerStats>; label?: (key: string) => string }) {
+/** Under 30 results a group is flagged, never hidden. */
+function LowSample({ low }: { low: boolean }) {
+  return low ? <> <Pill tone="warn">low sample</Pill></> : null;
+}
+
+function GroupList({ groups, label = (k) => k, flagLow = false }: {
+  groups: Record<string, LedgerStats>; label?: (key: string) => string; flagLow?: boolean;
+}) {
   return (
     <ul className="m-0 divide-y divide-line pl-0 text-sm">
       {Object.entries(groups).map(([k, s]) => {
@@ -121,7 +131,7 @@ function GroupList({ groups, label = (k) => k }: { groups: Record<string, Ledger
         return (
           <li key={k} className="grid list-none grid-cols-[minmax(0,1fr)_auto] items-baseline gap-x-3 py-2 first:pt-0
             lg:grid-cols-[minmax(0,1fr)_4.5rem_5.5rem_6.5rem_5rem]">
-            <span className="font-semibold">{label(k)}</span>
+            <span className="font-semibold">{label(k)}{flagLow && <LowSample low={s.low_sample} />}</span>
             <span className="hidden text-right lg:inline">{s.picks} picks</span>
             <span className="hidden text-right lg:inline">{s[`n_${H}`] ?? 0} at 63d</span>
             <span className="hidden text-right lg:inline">beat RSP {fmtPct(s[`beat_rsp_${H}`], 0, false)}</span>
@@ -131,6 +141,81 @@ function GroupList({ groups, label = (k) => k }: { groups: Record<string, Ledger
         );
       })}
     </ul>
+  );
+}
+
+/** Average same-day percentile per horizon (50 is a coin flip); hidden for a payload without it. */
+function Percentiles({ s }: { s: LedgerStats }) {
+  if (!HORIZONS.some((h) => `avg_pctile_${h}` in s)) return null;
+  // The ledger's own rule, on this block's own count: the payload carries no flag for it.
+  const n: unknown = s[`n_pctile_${H}`];
+  const low = typeof n !== "number" || n < LOW_SAMPLE;
+  return (
+    <div className="mt-4 border-t border-line pt-3">
+      <p className="mb-1.5 text-xs text-muted">
+        Rank of each pick's return within its day's in-context names (0–100, 50 is chance)<LowSample low={low} />
+      </p>
+      <div className="grid grid-cols-2 gap-y-2 lg:grid-cols-4">
+        {HORIZONS.map((h) => (
+          <Stat key={h} label={`${h} sessions`} value={fmtNum(s[`avg_pctile_${h}`], 1)} sub={`n ${s[`n_pctile_${h}`] ?? 0}`} />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** Latest point of the size-weighted, non-compounded account series. */
+function AccountTiles({ points }: { points: AccountPoint[] | undefined }) {
+  const p = points?.at(-1);
+  if (!p) return null;
+  return (
+    <Card className="mb-5 lg:p-5">
+      <h2 className="mb-2.5 mt-0 text-sm font-bold">Account, {shortDate(p.date)}</h2>
+      <div className="grid grid-cols-2 gap-y-3 lg:grid-cols-4 lg:divide-x lg:divide-line lg:[&>*]:px-4 lg:[&>*:first-child]:pl-0">
+        <Stat label="Deployed" value={fmtPct(p.gross_pct, 1, false)} sub="of the account, open positions" />
+        <Stat label="Account return" value={<Num value={p.book_pct} />} sub="at the sizes taken" />
+        <Stat label="At full size" value={<Num value={p.book_unscaled_pct} />} sub="before momentum scaling" />
+        <Stat label="RSP, same weights" value={<Num value={p.rsp_same_weights_pct} />} sub="over each position's window" />
+      </div>
+    </Card>
+  );
+}
+
+function HorizonRows({ rows }: { rows: [h: Horizon, n: number, value: string][] }) {
+  return <Rows items={rows.map(([h, n, value]) => [`${h} sessions (n ${n})`, value] as const)} />;
+}
+
+function Reviews({ r }: { r: ReviewStats }) {
+  return (
+    <Fold title="Exit calls vs. the fixed rule" count={r.n}>
+      <p className="mb-2 text-xs text-muted">
+        {r.n} position{r.n === 1 ? "" : "s"} sold on paper at the agent's first exit call<LowSample low={r.low_sample} />.
+        Paper minus rule: positive means the call added return.
+      </p>
+      <HorizonRows rows={HORIZONS.map((h) => [h, r[`n_${h}`] ?? 0,
+        `rule ${fmtPct(r[`avg_rule_pct_${h}`])}, paper ${fmtPct(r[`avg_paper_pct_${h}`])}, ${fmtPct(r[`avg_paper_vs_rule_${h}`])}`])} />
+    </Fold>
+  );
+}
+
+function WatchList({ title, w }: { title: string; w: WatchSummary }) {
+  return (
+    <>
+      <SubHead>{title}: {w.n} name{w.n === 1 ? "" : "s"}<LowSample low={w.low_sample} /></SubHead>
+      <HorizonRows rows={HORIZONS.map((h) => [h, w[`n_${h}`] ?? 0,
+        `${fmtPct(w[`avg_pct_${h}`])}, vs RSP ${fmtPct(w[`avg_ex_rsp_${h}`])}, beat RSP ${fmtPct(w[`beat_rsp_${h}`], 0, false)}`])} />
+    </>
+  );
+}
+
+function Watch({ watch }: { watch: NonNullable<Ledger["watch"]> }) {
+  if (!watch.watchlist && !watch.avoid) return null;
+  return (
+    <Fold title="Watchlist and avoid, close to close">
+      <p className="mb-2 text-xs text-muted">Each name from its first mention, no stops or costs.</p>
+      {watch.watchlist && <WatchList title="Watchlist" w={watch.watchlist} />}
+      {watch.avoid && <WatchList title="Avoid" w={watch.avoid} />}
+    </Fold>
   );
 }
 
@@ -162,7 +247,9 @@ export default function Record({ ledger }: { ledger: Ledger }) {
           Entry at the first open after publishing; a wide stop is the only exit before 126 sessions. {ledger.stats.cost_assumption}.
           Every result is shown next to RSP (equal weight) and SPY held over the same window.
         </p>
+        <Percentiles s={s} />
       </Card>
+      <AccountTiles points={ledger.account} />
       <h2 className="mx-0.5 mb-2.5 flex flex-wrap items-baseline gap-x-2 text-lg font-bold">
         All positions <span className="text-xs font-normal text-muted">{picks.length}</span>
       </h2>
@@ -177,6 +264,14 @@ export default function Record({ ledger }: { ledger: Ledger }) {
               "Signals it picked": ledger.control.picked, "Signals it passed on": ledger.control.unpicked }} />
             <p className="mb-1.5 mt-4 text-xs font-semibold text-muted">Same setup, picked vs. passed on</p>
             <GroupList groups={ledger.control.by_setup} />
+            {ledger.control.by_gate && <>
+              <p className="mb-1.5 mt-4 text-xs font-semibold text-muted">Signals by SPY gate</p>
+              <GroupList groups={ledger.control.by_gate} label={(k) => k === "gate on" ? "Gate on" : "Gate off"} flagLow />
+            </>}
+            {ledger.control.matched && <>
+              <p className="mb-1.5 mt-4 text-xs font-semibold text-muted">Agent's picks at the control's levels</p>
+              <GroupList groups={{ Matched: ledger.control.matched }} flagLow />
+            </>}
             <p className="mb-0 mt-3 text-xs text-muted">
               {ledger.control.rule}. Picked vs. passed on, at the same levels and within one setup, isolates the
               agent's selection.
@@ -186,6 +281,8 @@ export default function Record({ ledger }: { ledger: Ledger }) {
         <div>
           <Fold title="By conviction"><GroupList groups={ledger.stats.by_conviction} label={(k) => `Conviction ${k}`} /></Fold>
           <Fold title="By setup"><GroupList groups={ledger.stats.by_setup} label={setupLabel} /></Fold>
+          {ledger.stats.reviews && <Reviews r={ledger.stats.reviews} />}
+          {ledger.watch && <Watch watch={ledger.watch} />}
         </div>
       </div>
     </>

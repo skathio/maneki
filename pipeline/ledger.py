@@ -19,15 +19,21 @@
 #   - Round-trip costs: 0.10% commission + 0.10% slippage of entry, deducted
 #     in R and in percent.
 # Outcomes are marked at +21/42/63/126 session closes (a stopped trade keeps its
-# exit) in R and in percent, next to SPY and RSP over the same window, with
+# exit, and still gets a mark at each later horizon) in R and in percent, next to
+# SPY and RSP from entry to that horizon, with
 # MFE/MAE in R. Rows are priced on their pick date: evaluate() takes bars in
 # that basis (daily.py rescales split-adjusted bars back).
 #
 # Control arm: every in-context mechanical signal of the day (Chart Check's
-# A/B rule, below), picked or not, is tracked with the same fill model at
-# fixed default levels. Picked vs unpicked rows of the control, at identical
+# A/B rule, below, with the SPY gate recorded rather than required), picked or
+# not, plus one matched row per agent pick, is tracked with the same fill
+# model at fixed default levels. Picked vs unpicked rows of the control, at identical
 # levels, measure the agent's selection; picks vs the control measure
 # selection and level choices together.
+#
+# Exit reviews: the agent's first `exit` review of a filled position is graded
+# as a paper exit at the next open after that run was published (paper.py),
+# next to the fixed rule's outcome, which it never changes.
 # =============================================================================
 import datetime as dt
 from zoneinfo import ZoneInfo
@@ -35,10 +41,12 @@ from zoneinfo import ZoneInfo
 from . import features as feat_mod
 
 RULES_VERSION = "v2"
+RULES_START = "2026-10-30"  # first session under RULES_VERSION
 COST_FRACTION = 0.002
 HORIZONS = (21, 42, 63, 126)
 HEADLINE = 63  # the horizon the dashboard leads with and the low-sample flag counts
 LOW_SAMPLE = 30
+MIN_PCTILE_SET = 20  # in-context names with a return, the pick included, below which a percentile is noise
 UPSIDE_REF_PCT = 20.0  # reference marker only, never an exit
 ET = ZoneInfo("America/New_York")
 US_OPEN = dt.time(9, 30)
@@ -172,6 +180,85 @@ def evaluate(pick, days, bars, spy_bars, rsp_bars=None):
     return pick
 
 
+def mark_stopped(pick, days, spy_bars, rsp_bars=None):
+    """Give a stopped row its mark at every horizon that has passed since the stop (idempotent).
+
+    Own % and R stay at the stop exit; SPY and RSP run from the entry-day open to the horizon
+    close, as evaluate() measures them. The exit fields are never touched, so a later run whose
+    bars no longer show the stop can't rewrite it. Sessions are counted on SPY's calendar."""
+    if not days or days[0].isoformat() > pick["as_of"] or not pick.get("entry_date"):
+        return pick
+    held = [(d, b) for d, b in _sessions_after(days, spy_bars, pick["as_of"]) if d >= pick["entry_date"]]
+    if not held or held[0][0] != pick["entry_date"]:
+        return pick
+    bench = {"spy_pct": dict(held)}
+    if rsp_bars:
+        bench["rsp_pct"] = dict(_sessions_after(days, rsp_bars, pick["as_of"]))
+    for h in HORIZONS:
+        key = str(h)
+        if h > len(held) or key in pick["pct"]:
+            continue
+        day = held[h - 1][0]
+        pick["pct"][key], pick["r"][key] = pick["exit_pct"], pick["exit_r"]
+        for field, series in bench.items():
+            entry_bar, close_bar = series.get(pick["entry_date"]), series.get(day)
+            if entry_bar and close_bar:
+                pick[field][key] = round(100 * (close_bar[3] / entry_bar[0] - 1), 2)
+    return pick
+
+
+def needs_marks(row):
+    """A stopped row is re-evaluated until its last horizon has passed."""
+    return row["status"] == "stopped" and str(max(HORIZONS)) not in row["pct"]
+
+
+def in_context(feat):
+    """Chart Check's context without its trigger: eligible, trend stacked, RS rising, not extended.
+    Anything not plainly typed is out, so a malformed features file can't fail a publish."""
+    if not isinstance(feat, dict):
+        return False
+    ext = feat.get("ext_ema21_atr")
+    return (feat.get("eligible") is True and feat.get("trend_stack") is True and feat.get("rs_rising") is True
+            and isinstance(ext, (int, float)) and not isinstance(ext, bool) and ext <= feat_mod.MAX_EXT_ATR)
+
+
+def percentile_of(value, values):
+    """Percentile (0-100) of `value` within `values`, which include it once; ties count half."""
+    below = sum(v < value for v in values)
+    tied = sum(v == value for v in values)
+    return round(100 * (below + tied / 2) / len(values), 1)
+
+
+def pick_pctile(pick, days, panel, feats):
+    """{horizon: percentile} of the pick's forward return within its day's in-context set, for each
+    horizon passed since `as_of` (sessions counted on SPY's calendar). Close to close from the as-of
+    close, no stops, no costs: it grades selection only. The set is every in-context name of
+    `feats` plus the pick; fewer than MIN_PCTILE_SET names with a return, or `feats` None
+    (unreadable), gives None. Returns None when the as-of bar is outside the stored window."""
+    index = {d.isoformat(): i for i, d in enumerate(days)}
+    start = index.get(pick["as_of"])
+    if start is None:
+        return None
+    calendar = [d for d, _ in _sessions_after(days, panel.get("SPY") or [], pick["as_of"])]
+    names = {t for t, f in (feats or {}).items() if in_context(f)} | {pick["ticker"]}
+
+    def ret(ticker, i):
+        bars = panel.get(ticker) or []
+        base, last = (bars[start], bars[i]) if i < len(bars) else (None, None)
+        return last[3] / base[3] - 1 if base and last and base[3] > 0 else None
+
+    out = {}
+    for h in HORIZONS:
+        if h > len(calendar):
+            break
+        i = index[calendar[h - 1]]
+        rets = {t: r for t in names if (r := ret(t, i)) is not None}
+        own = rets.get(pick["ticker"])
+        ok = feats is not None and own is not None and len(rets) >= MIN_PCTILE_SET
+        out[str(h)] = percentile_of(own, list(rets.values())) if ok else None
+    return out
+
+
 def _avg(vals, nd=2):
     return round(sum(vals) / len(vals), nd) if vals else None
 
@@ -199,6 +286,9 @@ def summarize(group):
         out[f"avg_ex_rsp_{h}"] = _avg(ex_rsp)
         out[f"avg_ex_spy_{h}"] = _avg(ex_spy)
         out[f"beat_rsp_{h}"] = round(100 * sum(v > 0 for v in ex_rsp) / len(ex_rsp), 1) if ex_rsp else None
+        ranks = [v for p in group if (v := (p.get("pctile") or {}).get(key)) is not None]
+        out[f"avg_pctile_{h}"] = _avg(ranks, 1)
+        out[f"n_pctile_{h}"] = len(ranks)
     marks = [p["mark"] for p in filled if p.get("mark")]
     out["avg_mark_pct"] = _avg([m["pct"] for m in marks])
     out["avg_mark_ex_rsp"] = _avg([m["pct"] - m["rsp_pct"] for m in marks if "rsp_pct" in m])
@@ -208,18 +298,42 @@ def summarize(group):
 
 
 def control_stats(rows):
-    """Agent selection vs the bare signal (identical levels)."""
+    """Agent selection vs the bare signal (identical levels). The signal groups hold signal rows
+    only; matched rows (one per agent pick, at the control's levels) are summarized apart. Rows
+    stored before `source`/`gate_on` existed are signals taken with the gate on."""
+    signal = [r for r in rows if r.get("source", "signal") == "signal"]
     return {"version": RULES_VERSION,
-            "all": summarize(rows),
-            "picked": summarize([r for r in rows if r["picked"]]),
-            "unpicked": summarize([r for r in rows if not r["picked"]]),
+            "all": summarize(signal),
+            "picked": summarize([r for r in signal if r["picked"]]),
+            "unpicked": summarize([r for r in signal if not r["picked"]]),
             # The control is mostly pullbacks, the picks mostly breakouts: compare within a setup.
             "by_setup": {f"{label} · {'picked' if arm else 'passed on'}":
-                         summarize([r for r in rows if r["setup"] == setup and r["picked"] == arm])
+                         summarize([r for r in signal if r["setup"] == setup and r["picked"] == arm])
                          for setup, label in (("breakout", "Breakout"), ("pullback_reclaim", "Pullback")) for arm in (True, False)},
-            "rule": (f"Every in-context A/B signal (SPY gate on, trend stacked, RS rising, not extended, "
-                     f"breakout on {feat_mod.VOL_SURGE}x volume or pullback reclaim) at fixed levels: "
-                     f"stop {CONTROL_STOP_ATR} ATR, buy up to +{CONTROL_CHASE_ATR} ATR, one open row per ticker")}
+            "by_gate": {f"gate {'on' if on else 'off'}": summarize([r for r in signal if r.get("gate_on", True) == on])
+                        for on in (True, False)},
+            "matched": summarize([r for r in rows if r.get("source") == "matched"]),
+            "rule": (f"Every in-context A/B signal (trend stacked, RS rising, not extended, "
+                     f"breakout on {feat_mod.VOL_SURGE}x volume or pullback reclaim; the SPY gate is recorded, not required) "
+                     f"and one matched row per agent pick at its setup, at fixed levels: "
+                     f"stop {CONTROL_STOP_ATR} ATR, buy up to +{CONTROL_CHASE_ATR} ATR, one open row per ticker and source")}
+
+
+def review_stats(picks):
+    """The agent's exit calls vs the fixed rule, over the positions with a paper exit. The
+    difference is paper minus fixed rule: positive means the call added return."""
+    graded = [p for p in picks if p.get("paper")]
+    out = {"n": len(graded)}
+    for h in HORIZONS:
+        key = str(h)
+        # paper.paper_exit only marks a horizon the fixed-rule row has.
+        pairs = [(p["pct"][key], p["paper"]["pct"][key]) for p in graded if key in p["paper"]["pct"]]
+        out[f"n_{h}"] = len(pairs)
+        out[f"avg_rule_pct_{h}"] = _avg([rule for rule, _ in pairs])
+        out[f"avg_paper_pct_{h}"] = _avg([paper for _, paper in pairs])
+        out[f"avg_paper_vs_rule_{h}"] = _avg([paper - rule for rule, paper in pairs])
+    out["low_sample"] = len(graded) < LOW_SAMPLE
+    return out
 
 
 def stats(picks):
@@ -232,4 +346,5 @@ def stats(picks):
             "all": summarize(picks),
             "by_conviction": {k: v for k, v in by_conviction.items() if v["picks"]},
             "by_setup": {k: summarize(v) for k, v in sorted(by_setup.items())},
+            "reviews": review_stats(picks),
             "cost_assumption": "Costs: 0.10% commission + 0.10% slippage round trip"}
