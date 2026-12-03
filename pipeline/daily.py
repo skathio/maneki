@@ -18,7 +18,7 @@ import subprocess
 
 from . import analysis as analysis_mod
 from . import features as feat_mod
-from . import history, ledger, sources, universe
+from . import account, history, ledger, matched, paper, runs, sources, universe, watch
 from .common import REPO_ROOT, SITE_DATA_DIR, log, read_json, write_json
 
 EARNINGS_AHEAD_DAYS = 100
@@ -385,8 +385,7 @@ def publish(root, as_of=None, encrypt=True):
                    "breadth": market["breadth"]}
     dash = os.path.join(root, "dashboard")
     write_json(os.path.join(dash, "days", f"{as_of}.json"), day_payload, compact=True)
-    write_json(os.path.join(dash, "ledger.json"), {"updated": as_of, "stats": ledger.stats(picks), "picks": picks,
-                                                   "control": ledger.control_stats(control)}, compact=True)
+    _write_record(root, as_of, picks, control)
     days = sorted(name[:10] for name in os.listdir(os.path.join(dash, "days")) if name.endswith(".json"))
     write_json(os.path.join(dash, "index.json"), {"latest": days[-1], "days": days}, compact=True)
     log("publish.payload", as_of=as_of, candidates=len(result["candidates"]), ledger=len(picks), book=len(held))
@@ -395,41 +394,68 @@ def publish(root, as_of=None, encrypt=True):
     return dash
 
 
+def _write_record(root, as_of, picks, control):
+    """The dashboard's ledger payload: picks and their stats, the control arm, the watch arms and the
+    account series."""
+    write_json(os.path.join(root, "dashboard", "ledger.json"), {"updated": as_of, "stats": ledger.stats(picks), "picks": picks,
+                                                   "control": ledger.control_stats(control),
+                                                   "watch": watch.summary(watch.update(root, as_of, to_pick_basis)),
+                                                   "account": account.series(root, as_of, picks, to_pick_basis)},
+               compact=True)
+
+
 def _update_ledger(root, as_of, result, feats, published_utc, scale=None):
     path = os.path.join(root, "ledger.json")
     picks = {p["id"]: p for p in read_json(path, [])}
     for c in result["candidates"]:
         pick = ledger.new_pick(as_of, c, c["levels"], feats[c["ticker"]], c["sector"], published_utc, scale)
         picks.setdefault(pick["id"], pick)  # a re-publish never rewrites a past call
-    return _evaluate_and_write(root, path, picks)
+    runs.update_percentiles(root, picks)
+    return _evaluate_and_write(root, path, picks, grade_reviews=True)
 
 
 def _update_control(root, as_of, feats, risk_on, earnings, members, picks, published_utc, scale=None):
-    """Track every in-context mechanical signal of `as_of` at fixed levels (see ledger.py).
-    Same hard earnings rule as new positions, one open row per ticker. `picked` follows the
-    ledger, so a re-publish keeps it in step; outcomes are never rewritten."""
+    """Track `as_of` at fixed levels (see ledger.py): every in-context mechanical signal whatever
+    the SPY gate (`source` "signal", same hard earnings rule as new positions), and one row per
+    agent pick at the pick's setup (`source` "matched"; a past pick without one is backfilled from
+    its day's stored run). `gate_on` records the day's gate; one open row per ticker within a
+    source. `picked` follows the ledger, so a re-publish keeps it in step; outcomes are never
+    rewritten."""
     path = os.path.join(root, "control.json")
     rows = {r["id"]: r for r in read_json(path, [])}
-    picked = {p["ticker"] for p in picks if p["as_of"] == as_of}
-    held = {r["ticker"] for r in rows.values()
+    todays_picks = {p["ticker"]: p for p in picks if p["as_of"] == as_of}
+    matched.backfill(root, as_of, rows, picks)
+    # Rows stored before the source field existed are all mechanical signals.
+    held = {(r.get("source", "signal"), r["ticker"]) for r in rows.values()
             if ledger.is_open(r) and r["as_of"] < as_of}
-    for ticker, f in sorted(feats.items()):
-        setup = ledger.control_setup(f, risk_on)
-        nxt = (earnings.get(ticker) or {}).get("next")
-        if not setup or ticker in held or (nxt and nxt["sessions_away"] < MIN_EARNINGS_SESSIONS):
-            continue
-        c = {"ticker": ticker, "setup": setup, "conviction": 0, "stop_atr": ledger.CONTROL_STOP_ATR,
-             "max_chase_atr": ledger.CONTROL_CHASE_ATR, "horizon_sessions": max(ledger.HORIZONS)}
+
+    def add(ticker, setup, source, suffix=""):
+        if (source, ticker) in held:
+            return
+        f = feats[ticker]
+        c = matched.candidate(ticker, setup)
         sector = members.get(ticker, {}).get("sector", "Unknown")
         row = ledger.new_pick(as_of, c, analysis_mod.levels(c, f), f, sector, published_utc, scale)
+        row["id"] += suffix
+        row.update(source=source, gate_on=risk_on)
         rows.setdefault(row["id"], row)
+
+    for ticker, f in sorted(feats.items()):
+        # The gate is recorded on the row, not required: control_setup keeps Chart Check's rule.
+        setup = ledger.control_setup(f, True)
+        nxt = (earnings.get(ticker) or {}).get("next")
+        if setup and not (nxt and nxt["sessions_away"] < MIN_EARNINGS_SESSIONS):
+            add(ticker, setup, "signal")
+    for ticker, p in sorted(todays_picks.items()):
+        if ticker in feats:
+            add(ticker, p["setup"], "matched", ":matched")
     for r in rows.values():
         if r["as_of"] == as_of:
-            r["picked"] = r["ticker"] in picked
+            r["picked"] = r["ticker"] in todays_picks
     return _evaluate_and_write(root, path, rows)
 
 
-def _evaluate_and_write(root, path, rows):
+def _evaluate_and_write(root, path, rows, grade_reviews=False):
     tickers = sorted({r["ticker"] for r in rows.values()} | {"SPY", "RSP"})
     days, panel = history.load_panel(root, tickers)
     splits = history.split_factors(read_json(history._paths(root)["splits"], []), days[-1]) if days else {}
@@ -437,6 +463,12 @@ def _evaluate_and_write(root, path, rows):
         if ledger.is_open(r) and panel.get(r["ticker"]):
             bars = to_pick_basis(panel[r["ticker"]], splits.get(r["ticker"]), r["as_of"])
             ledger.evaluate(r, days, bars, panel["SPY"], panel.get("RSP"))
+        elif ledger.needs_marks(r) and panel.get("SPY"):
+            ledger.mark_stopped(r, days, panel["SPY"], panel.get("RSP"))
+    if grade_reviews:
+        paper.grade(rows.values(), runs.exit_reviews(root, rows.values()), days,
+                    lambda r: to_pick_basis(panel[r["ticker"]], splits.get(r["ticker"]), r["as_of"])
+                    if panel.get(r["ticker"]) else None)
     ordered = sorted(rows.values(), key=lambda r: (r["as_of"], r["ticker"]))
     write_json(path, ordered)
     return ordered

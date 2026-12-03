@@ -18,6 +18,7 @@ scripts/
 # Local agent/session state — never commit
 .claude/audit.log
 .claude/somi-state/
+.somi/
 
 # Local secrets — never commit
 .env

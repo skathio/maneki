@@ -373,15 +373,17 @@ class ControlArm(unittest.TestCase):
 
     def test_tracks_signals_with_fixed_levels_and_picked_flag(self):
         with tempfile.TemporaryDirectory() as root:
-            rows = self._run(root, [{"as_of": "2026-10-29", "ticker": "AAA"}],
+            rows = self._run(root, [{"as_of": "2026-10-29", "ticker": "AAA", "setup": "breakout"}],
                              earnings={"CCC": {"next": {"sessions_away": 2}}})
-            self.assertEqual([(r["ticker"], r["setup"], r["picked"]) for r in rows],
+            signal = [r for r in rows if r["source"] == "signal"]
+            self.assertEqual([(r["ticker"], r["setup"], r["picked"]) for r in signal],
                              [("AAA", "breakout", True), ("BBB", "pullback_reclaim", False)])
-            self.assertEqual(rows[0]["stop"], 91.0)  # 4.5 ATR
-            self.assertEqual(rows[0]["entry_max"], 101.0)  # +0.5 ATR
+            self.assertEqual(signal[0]["stop"], 91.0)  # 4.5 ATR
+            self.assertEqual(signal[0]["entry_max"], 101.0)  # +0.5 ATR
             # A re-publish with a different pick moves the flag but keeps the rows.
-            rows = self._run(root, [{"as_of": "2026-10-29", "ticker": "BBB"}])
-            self.assertEqual({r["ticker"]: r["picked"] for r in rows}, {"AAA": False, "BBB": True, "CCC": False})
+            rows = self._run(root, [{"as_of": "2026-10-29", "ticker": "BBB", "setup": "pullback_reclaim"}])
+            signal = [r for r in rows if r["source"] == "signal"]
+            self.assertEqual({r["ticker"]: r["picked"] for r in signal}, {"AAA": False, "BBB": True, "CCC": False})
             s = ledger.control_stats(rows)
             self.assertEqual((s["all"]["picks"], s["picked"]["picks"], s["unpicked"]["picks"]), (3, 1, 2))
 
