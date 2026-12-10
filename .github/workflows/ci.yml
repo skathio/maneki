@@ -40,7 +40,7 @@ concurrency:
 jobs:
   ci:
     # hashira v3.1.0 (peeled tag commit).
-    uses: skathio/hashira/.github/workflows/static-webapp-ci.yml@c2b1a7204222c5d10bbf2e9dafb85b678505a6e4
+    uses: skathio/hashira/.github/workflows/static-webapp-ci.yml@e9e6b5e460babc53c6059012f3cc75a880a74acc
     permissions:
       contents: read # check out the repository
       id-token: write # upload-pages-artifact authenticates to Pages
@@ -75,4 +75,4 @@ jobs:
       id-token: write # deploy-pages authenticates to Pages with OIDC
       pages: write # deploy-pages publishes the site
     steps:
-      - uses: skathio/hashira/.github/actions/pages-deploy@c2b1a7204222c5d10bbf2e9dafb85b678505a6e4
+      - uses: skathio/hashira/.github/actions/pages-deploy@e9e6b5e460babc53c6059012f3cc75a880a74acc
