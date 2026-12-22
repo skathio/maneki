@@ -81,7 +81,12 @@ def build_earnings(as_of, tickers):
         if day.weekday() >= 5:
             continue
         checked += 1
-        for row in sources.safe(sources.nasdaq_earnings, day, default=[]) or []:
+        rows = sources.safe(sources.nasdaq_earnings, day)
+        if rows is None:
+            # Each failed date costs minutes of retries, and an outage fails them all.
+            log("nasdaq.skipped", from_day=day.isoformat())
+            break
+        for row in rows:
             if row["ticker"] in wanted:
                 nasdaq[row["ticker"]] = row
 
