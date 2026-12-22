@@ -85,6 +85,25 @@ class HttpGetFailures(unittest.TestCase):
             out = daily.build_earnings(DAY, ["AAA"])
         self.assertEqual(out["AAA"]["next"]["date"], "2026-12-22")
         self.assertEqual(out["AAA"]["next"]["sources"], ["finnhub"])
+        self.assertEqual(self.urlopen.call_count, common.MAX_RETRIES + 1)  # one date tried, not all ten
+
+
+class NasdaqCrossCheck(unittest.TestCase):
+    def build(self, nasdaq):
+        with mock.patch.object(daily, "_finnhub_calendar", return_value=[]), \
+                mock.patch.object(sources, "nasdaq_earnings", side_effect=nasdaq, __name__="nasdaq_earnings") as fetch:
+            return daily.build_earnings(DAY, ["AAA"]), fetch
+
+    def test_days_without_reports_do_not_stop_the_lookup(self):
+        _, fetch = self.build(lambda day: [])
+        self.assertEqual(fetch.call_count, daily.NASDAQ_AHEAD_WEEKDAYS)
+
+    def test_dates_found_before_a_failure_are_kept(self):
+        row = {"ticker": "AAA", "date": "2026-12-18", "time": "amc", "eps_forecast": None, "n_estimates": None}
+        out, fetch = self.build([[row], common.HttpError("https://example.test", None, "down")])
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(out["AAA"]["next"]["date"], "2026-12-18")
+        self.assertEqual(out["AAA"]["next"]["sources"], ["nasdaq"])
 
 
 if __name__ == "__main__":
