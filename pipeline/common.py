@@ -14,6 +14,7 @@
 #   - FRED takes its key only as a URL parameter, so it is a plain env var.
 # =============================================================================
 import gzip
+import http.client
 import json
 import os
 import sys
@@ -93,6 +94,20 @@ def redact(url):
     return urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(clean)))
 
 
+# Failures of the connection itself. urlopen wraps only those raised while sending the request in
+# URLError (an OSError); a dropped response surfaces as a bare OSError or as one of the http.client
+# errors. Not all of HTTPException: InvalidURL is a caller bug, and its message holds the raw URL.
+CONNECTION_ERRORS = (OSError, http.client.BadStatusLine, http.client.IncompleteRead)
+
+
+def _error_body(exc):
+    """Body of an error response, or empty when the connection drops while reading it."""
+    try:
+        return exc.read()
+    except CONNECTION_ERRORS:
+        return b""
+
+
 def http_get(url, headers=None, retry_statuses=(429, 500, 502, 503, 504)):
     """GET with bounded exponential backoff. Returns body bytes or raises HttpError."""
     hdrs = {"User-Agent": BROWSER_UA, "Accept-Encoding": "gzip", **(headers or {})}
@@ -106,14 +121,14 @@ def http_get(url, headers=None, retry_statuses=(429, 500, 502, 503, 504)):
                     body = gzip.decompress(body)
                 return body
         except urllib.error.HTTPError as exc:
-            body = exc.read()
+            body = _error_body(exc)
             if exc.code in retry_statuses and attempt < MAX_RETRIES:
                 log("http.retry", url=redact(url), status=exc.code, attempt=attempt + 1)
                 time.sleep(delay)
                 delay *= 2
                 continue
             raise HttpError(url, exc.code, body.decode("utf-8", "replace")) from None
-        except (urllib.error.URLError, TimeoutError) as exc:
+        except CONNECTION_ERRORS as exc:
             if attempt < MAX_RETRIES:
                 log("http.retry", url=redact(url), error=str(exc), attempt=attempt + 1)
                 time.sleep(delay)
